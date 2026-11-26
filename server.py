@@ -8,7 +8,7 @@ Run:   python3 ~/bin/session-board/server.py         # index + serve on 127.0.0.
        python3 ~/bin/session-board/server.py --reindex   # full reindex, print stats, exit
 Env:   CSB_PORT (default 8787)
 """
-import os, sys, re, glob, json, time, calendar, secrets, sqlite3, subprocess, urllib.parse, threading
+import os, sys, re, glob, json, time, calendar, secrets, shutil, sqlite3, subprocess, urllib.parse, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOME     = os.path.expanduser("~")
@@ -305,6 +305,22 @@ def init_db(c):
     CREATE VIRTUAL TABLE IF NOT EXISTS session_fts USING fts5(
       title, last_prompt, project, content, tokenize='porter'
     );
+    -- Focus triage (triage.py). urgent/important are 'yes'|'no'|'unsure'. Never touches meta.
+    CREATE TABLE IF NOT EXISTS ai_triage(
+      session_id TEXT PRIMARY KEY, urgent TEXT, important TEXT, state TEXT, reason TEXT,
+      next_action TEXT, judged_at TEXT, judged_mtime REAL, judged_status TEXT, model TEXT
+    );
+    -- Your explicit urgent/important calls, append-only (latest row per session wins; a row with
+    -- both NULL = "let the AI decide again"). Also the triager's memory: it learns from these.
+    CREATE TABLE IF NOT EXISTS label_log(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, at TEXT, urgent TEXT, important TEXT,
+      ai_urgent TEXT, ai_important TEXT, ai_reason TEXT, title TEXT, project TEXT
+    );
+    -- Rules the triager distilled from your labels, versioned so you can see how it changed.
+    CREATE TABLE IF NOT EXISTS ai_lessons(
+      version INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, text TEXT, label_upto INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS notify_seen(key TEXT PRIMARY KEY, at TEXT);
     """)
     # migrate older DBs that predate a column (ADD COLUMN is a no-op error if it exists)
     for col, decl in (("last_msg", "TEXT"), ("prev_titles", "TEXT"), ("source", "TEXT DEFAULT 'claude'")):
@@ -551,6 +567,41 @@ def read_kiro_live():
     return out
 
 
+BG_DONE_STATES = {"done", "failed", "stopped", "completed", "cancelled", "canceled", "killed", "exited"}
+_BG_CACHE = {"at": 0.0, "rows": []}
+_BG_LOCK = threading.Lock()
+
+
+def _claude_bin():
+    return shutil.which("claude") or os.path.join(HOME, ".local", "bin", "claude")
+
+
+def read_background():
+    """Background Claude sessions (dispatched via agent view) have no ~/.claude/sessions/<pid>.json,
+    so ask `claude agents --json` (fast: talks to the local daemon). Cached 10s. 'blocked' = needs you."""
+    with _BG_LOCK:
+        if time.time() - _BG_CACHE["at"] < 10:
+            return list(_BG_CACHE["rows"])
+        _BG_CACHE["at"] = time.time()
+        rows = []
+        try:
+            r = subprocess.run([_claude_bin(), "agents", "--json"], capture_output=True, text=True, timeout=8)
+            for x in json.loads(r.stdout or "[]"):
+                if x.get("kind") != "background" or not x.get("sessionId"):
+                    continue
+                st = (x.get("state") or x.get("status") or "").lower()
+                if st in BG_DONE_STATES:
+                    continue
+                status = "waiting" if st == "blocked" else ("idle" if st == "idle" else "busy")
+                rows.append(dict(sessionId=x["sessionId"], name=clean(x.get("name") or "", 60),
+                                 cwd=x.get("cwd") or "", status=status, kind="background",
+                                 startedAt=x.get("startedAt"), source="claude"))
+        except Exception:
+            pass
+        _BG_CACHE["rows"] = rows
+        return list(rows)
+
+
 def read_live():
     live = []
     for f in glob.glob(os.path.join(SESSIONS, "*.json")):
@@ -568,6 +619,8 @@ def read_live():
             continue  # PID was reused by another process
         d.setdefault("source", "claude")
         live.append(d)
+    seen = {d.get("sessionId") for d in live}
+    live += [b for b in read_background() if b["sessionId"] not in seen]
     live += read_kiro_live()
     return live
 
@@ -593,6 +646,7 @@ def build_active(c):
         "SELECT * FROM session WHERE session_id IN (%s)" % ",".join("?" * len(ids)), ids)} if ids else {}
     mm = meta_map(c, ids)
     gm = git_for(c, [d.get("cwd") for d in live])
+    fm = focus_map(c, ids, {d.get("sessionId"): d.get("status") for d in live})
     out = []
     for d in live:
         sid = d.get("sessionId") or ""
@@ -614,6 +668,7 @@ def build_active(c):
             status_since=ms_to_iso(d.get("statusUpdatedAt")),
             priority=m.get("priority"), resolved=m.get("resolved", 0), note=m.get("note", ""),
             git=gm.get(cwd, dict(is_repo=0, dirty=0, ahead=0, branch="")),
+            kind=d.get("kind", "interactive"), focus=fm.get(sid),
         ))
     # "waiting" = blocked on human input (permission prompt / question / plan approval) — surface it first
     order = {"waiting": 0, "busy": 1, "idle": 2}
@@ -626,6 +681,144 @@ def build_active(c):
     busy = sum(1 for r in out if r["status"] == "busy")
     return dict(active=out, stats=dict(active=len(out), waiting=waiting, busy=busy,
                                        idle=len(out) - waiting - busy))
+
+
+# ---------------------------------------------------------------- focus (urgent / important)
+FOCUS_WINDOW_DAYS = 14   # unresolved sessions idle longer than this drop out of the focus strip
+
+
+def latest_labels(c, ids=None):
+    """sid -> your latest explicit call {urgent, important} ('yes'|'no'|None). Clear rows drop out."""
+    rows = c.execute("SELECT l.* FROM label_log l JOIN (SELECT session_id, MAX(id) mid FROM label_log "
+                     "GROUP BY session_id) x ON l.id = x.mid").fetchall()
+    out = {}
+    for r in rows:
+        if ids is not None and r["session_id"] not in ids:
+            continue
+        if r["urgent"] is None and r["important"] is None:
+            continue
+        out[r["session_id"]] = dict(urgent=r["urgent"], important=r["important"], at=r["at"])
+    return out
+
+
+def _effective(ai, lab, status):
+    """Combine AI call, your label and live status into one verdict. Your call always wins; a session
+    blocked on you right now is urgent by definition (live, no need to wait for the next triage run)."""
+    out = {}
+    for ax in ("urgent", "important"):
+        if lab and lab.get(ax) in ("yes", "no"):
+            out[ax], out[ax + "_by"] = lab[ax], "you"
+        elif ax == "urgent" and status == "waiting":
+            out[ax], out[ax + "_by"] = "yes", "live"
+        elif ai and ai.get(ax) in ("yes", "no", "unsure"):
+            out[ax], out[ax + "_by"] = ai[ax], "ai"
+        else:
+            out[ax], out[ax + "_by"] = None, None
+    u, i = out["urgent"], out["important"]
+    if u is None and i is None:
+        group = "pending"            # not triaged yet
+    elif "unsure" in (u, i) or None in (u, i):
+        group = "ask"                # the triager couldn't tell: you decide
+    elif u == "yes" and i == "yes":
+        group = "ui"
+    elif u == "yes":
+        group = "u"
+    elif i == "yes":
+        group = "i"
+    else:
+        group = "rest"
+    out["group"] = group
+    if ai:
+        out.update(state=ai.get("state"), reason=ai.get("reason") or "", next_action=ai.get("next_action") or "",
+                   judged_at=ai.get("judged_at"), ai_urgent=ai.get("urgent"), ai_important=ai.get("important"))
+    return out
+
+
+def focus_map(c, ids, status_by_sid=None):
+    ids = [i for i in ids if i]
+    if not ids:
+        return {}
+    status_by_sid = status_by_sid or {}
+    ai = {}
+    for chunk in [ids[i:i + 400] for i in range(0, len(ids), 400)]:
+        for r in c.execute("SELECT * FROM ai_triage WHERE session_id IN (%s)" % ",".join("?" * len(chunk)), chunk):
+            ai[r["session_id"]] = dict(r)
+    labs = latest_labels(c, set(ids))
+    return {sid: _effective(ai.get(sid), labs.get(sid), status_by_sid.get(sid)) for sid in ids}
+
+
+def build_focus(c):
+    """The 'Do next' strip: unresolved sessions grouped urgent+important / your call / urgent / important,
+    plus the ones the triager thinks are finished (close them out)."""
+    live = {d.get("sessionId"): d for d in read_live() if d.get("sessionId")}
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - FOCUS_WINDOW_DAYS * 86400))
+    rows = c.execute("SELECT s.* FROM session s LEFT JOIN meta m USING(session_id) "
+                     "WHERE COALESCE(m.resolved,0)=0 AND (s.last_msg >= ? OR s.last_activity >= ?)",
+                     (cutoff, cutoff)).fetchall()
+    idx = {r["session_id"]: r for r in rows}
+    for sid in live:                      # live sessions are always in scope (even if not indexed yet)
+        if sid not in idx:
+            r = c.execute("SELECT * FROM session WHERE session_id=?", (sid,)).fetchone()
+            if r:
+                idx[sid] = r
+    resolved_live = {r["session_id"] for r in c.execute("SELECT session_id FROM meta WHERE resolved=1")}
+    ids = [sid for sid in idx if sid not in resolved_live]
+    fm = focus_map(c, ids, {sid: d.get("status") for sid, d in live.items()})
+    mm = meta_map(c, ids)
+    groups = dict(ui=[], ask=[], u=[], i=[], done=[])
+    pending = 0
+    for sid in ids:
+        f, r, d = fm[sid], idx[sid], live.get(sid)
+        if f["group"] == "pending":
+            pending += 1
+            continue
+        card = dict(
+            session_id=sid, source=r["source"] if "source" in r.keys() else "claude",
+            title=r["title"], project=r["project"], cwd=r["cwd"],
+            live=bool(d), status=(d.get("status") if d else None), kind=(d.get("kind", "interactive") if d else None),
+            last_msg=r["last_msg"], last_activity=r["last_activity"],
+            priority=mm.get(sid, {}).get("priority"), focus=f,
+        )
+        g = f["group"]
+        if f.get("state") == "looks_done" and not d and g in ("rest", "u", "i"):
+            g = "done"                    # finished per the triager: surface it to close, not to work on
+        if g in groups:
+            groups[g].append(card)
+    def key(x):   # blocked on you first, then live, then most recent
+        return (x["status"] != "waiting", not x["live"], -(epoch_utc(x["last_msg"] or x["last_activity"] or "") or 0))
+    for g in groups.values():
+        g.sort(key=key)
+    last = c.execute("SELECT MAX(judged_at) FROM ai_triage").fetchone()[0]
+    lv = c.execute("SELECT version, at FROM ai_lessons ORDER BY version DESC LIMIT 1").fetchone()
+    return dict(groups=groups, pending=pending, last_run=last,
+                lessons_version=(lv["version"] if lv else 0), labels=c.execute("SELECT COUNT(*) FROM label_log").fetchone()[0])
+
+
+def add_label(c, sid, urgent=None, important=None, clear=False):
+    """Record your explicit call. A missing axis keeps your previous call on that axis."""
+    if not sid:
+        return
+    prev = latest_labels(c, {sid}).get(sid, {})
+    if clear:
+        urgent = important = None
+    else:
+        urgent = urgent if urgent in ("yes", "no") else prev.get("urgent")
+        important = important if important in ("yes", "no") else prev.get("important")
+    ai = c.execute("SELECT * FROM ai_triage WHERE session_id=?", (sid,)).fetchone()
+    s = c.execute("SELECT title, project FROM session WHERE session_id=?", (sid,)).fetchone()
+    c.execute("INSERT INTO label_log(session_id,at,urgent,important,ai_urgent,ai_important,ai_reason,title,project) "
+              "VALUES(?,?,?,?,?,?,?,?,?)",
+              (sid, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), urgent, important,
+               ai["urgent"] if ai else None, ai["important"] if ai else None, ai["reason"] if ai else None,
+               s["title"] if s else None, s["project"] if s else None))
+    c.commit()
+
+
+def lessons_view(c):
+    vs = [dict(r) for r in c.execute("SELECT version, at, text, label_upto FROM ai_lessons ORDER BY version DESC LIMIT 10")]
+    labs = [dict(r) for r in c.execute("SELECT at, title, project, urgent, important, ai_urgent, ai_important "
+                                       "FROM label_log ORDER BY id DESC LIMIT 25")]
+    return dict(versions=vs, recent_labels=labs)
 
 
 def _prev_titles(r):
@@ -825,6 +1018,10 @@ class Handler(BaseHTTPRequestHandler):
                     c, qs.get("filter", ["unresolved"])[0], qs.get("sort", ["recent"])[0],
                     int(qs.get("limit", ["150"])[0]), int(qs.get("offset", ["0"])[0]),
                     include_active=qs.get("active", ["0"])[0] == "1"))
+            if u.path == "/api/focus":
+                return self._send(200, build_focus(c))
+            if u.path == "/api/lessons":
+                return self._send(200, lessons_view(c))
             if u.path == "/api/search":
                 return self._send(200, search(c, qs.get("q", [""])[0]))
             return self._send(404, {"error": "not found"})
@@ -859,6 +1056,14 @@ class Handler(BaseHTTPRequestHandler):
                 for sid in ids:
                     set_meta(c, sid, resolved=val)
                 return self._send(200, {"ok": True, "count": len(ids)})
+            if u.path == "/api/label":
+                add_label(c, body.get("session_id"), body.get("urgent"), body.get("important"),
+                          clear=bool(body.get("clear")))
+                return self._send(200, {"ok": True})
+            if u.path == "/api/triage/run":
+                subprocess.Popen(["systemctl", "--user", "start", "--no-block", "session-board-triage.service"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return self._send(200, {"ok": True})
             if u.path == "/api/rescan":
                 changed, total = reindex(c)
                 return self._send(200, {"ok": True, "changed": changed, "total": total})

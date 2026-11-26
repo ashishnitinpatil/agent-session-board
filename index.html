@@ -133,6 +133,42 @@
   .help-sec b{display:block;color:var(--fg);font-size:12.5px;letter-spacing:.02em;margin-bottom:2px}
   .help-sec p{margin:0;color:var(--dim);font-size:12.5px;line-height:1.5}
   .help-sec code{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11.5px}
+  /* ---- Do next (focus strip) ---- */
+  .focus{padding:12px 16px 2px;border-bottom:1px solid var(--line)}
+  .fhead{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+  .fhead h2{font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--fg);margin:0}
+  .fgroup{margin-bottom:10px}
+  .fgroup>summary{cursor:pointer;list-style:none;display:flex;gap:8px;align-items:center;font-size:12px;
+    color:var(--dim);margin-bottom:6px;user-select:none}
+  .fgroup>summary::-webkit-details-marker{display:none}
+  .fgroup>summary::before{content:"▸";color:var(--dim2);font-size:10px}
+  .fgroup[open]>summary::before{content:"▾"}
+  .fgroup>summary b{color:var(--fg);font-size:12.5px}
+  .fgroup .gdesc{color:var(--dim2)}
+  .fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:8px}
+  .fcard{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line2);border-radius:10px;padding:8px 10px}
+  .fcard.g-ui{border-left-color:var(--p1)} .fcard.g-u{border-left-color:var(--busy)}
+  .fcard.g-i{border-left-color:var(--p2)} .fcard.g-ask{border-left-color:var(--acc)} .fcard.g-done{border-left-color:var(--ok)}
+  .fcard.need{background:#ff6b730d;border-color:#ff6b7355;border-left-color:var(--need)}
+  .fcard .title{font-size:13px}
+  .why{color:var(--dim);font-size:12px;margin-top:3px}
+  .next{color:var(--fg);font-size:12.5px;margin-top:3px}
+  .next::before{content:"→ ";color:var(--acc)}
+  .uiset{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px;font-size:11.5px;color:var(--dim2)}
+  .seg{display:inline-flex;border:1px solid var(--line2);border-radius:20px;overflow:hidden}
+  .seg button{border:none;border-radius:0;padding:1px 9px;font-size:11px;background:transparent;color:var(--dim)}
+  .seg button+button{border-left:1px solid var(--line2)}
+  .seg button.on{background:#7cb0ff26;color:var(--fg);font-weight:600}
+  .seg.unsure{border-color:var(--acc);box-shadow:0 0 0 1px #7cb0ff44}
+  .by{font-size:10.5px;color:var(--dim2)}
+  .badge.q-ui{color:#ff9ea3;border-color:#e5555b66;background:#e5555b26;font-weight:600}
+  .badge.q-u{color:#e7bd6f;border-color:#e0a33a59;background:#e0a33a1f;font-weight:600}
+  .badge.q-i{color:#d1a24a;border-color:#c99a3f4d}
+  .badge.q-ask{color:var(--acc);border-color:#7cb0ff66}
+  .badge.bg{color:var(--dim);border-style:dashed}
+  .fempty{color:var(--dim2);font-size:12.5px;padding:4px 0 10px}
+  .lesson-list{margin:4px 0 10px;padding-left:18px;color:var(--fg);font-size:12.5px;line-height:1.55}
+  .lab-row{font-size:12px;color:var(--dim);padding:2px 0;border-bottom:1px solid var(--line)}
 </style>
 </head>
 <body>
@@ -147,6 +183,17 @@
   <button class="ghost" id="rescan" title="Re-index transcripts">↻ rescan</button>
   <button class="ghost" id="help" title="How this board works">?</button>
 </header>
+
+<section class="focus">
+  <div class="fhead">
+    <h2>Do next</h2>
+    <span class="stat" id="focusstat"></span>
+    <span class="grow" style="flex:1"></span>
+    <button class="ghost" id="triagenow" title="Run the AI triager now instead of waiting for the next 20-minute run">⟳ triage now</button>
+    <button class="ghost" id="learned" title="What the triager has learned from your calls">what it learned</button>
+  </div>
+  <div id="focusgroups"></div>
+</section>
 
 <main>
   <section class="col col-active">
@@ -232,6 +279,7 @@ function confirmDialog(msg, yesLabel="Yes"){
 }
 // The board's non-obvious, baked-in behaviours — surfaced so they aren't a mystery.
 const HELP_SECTIONS=[
+  ["Do next", el("p",{},"An AI triager runs every 20 minutes (systemd timer ", el("code",{text:"session-board-triage.timer"}),"). It re-checks live sessions and unresolved ones from the last 14 days that changed, and marks each urgent / important as yes, no or unsure, with a reason and your next action. The strip shows urgent + important first, then the ones it couldn't call (you decide), then urgent, then important. Your Yes/No always wins, is never overwritten, and teaches it: your calls become examples and get distilled into rules (see ", el("i",{text:"what it learned"}),"). A session blocked on you counts as urgent immediately. Desktop alerts fire only for newly urgent + important sessions and for new “your call” ones. It never changes your priority, notes or resolved flags.")],
   ["Refreshing", el("p",{},"The Active list polls every 10s. Each poll re-reads live sessions' transcripts, so a new or renamed session shows its real title within a refresh (throttled to ~20s per session, since a busy transcript can be 100+ MB). ", el("code",{text:"↻ rescan"}), " does a full re-index of all history.")],
   ["Sources", el("p",{},"The board tracks both Claude Code and Kiro-cli sessions. Kiro sessions carry a violet ", el("span",{class:"badge kiro",text:"kiro"})," tag; Claude is the unmarked default. Kiro exposes no busy/waiting state, so a live Kiro session shows as ", el("i",{text:"idle"}),". The resume-command button gives the right command for each (", el("code",{text:"claude --resume"})," vs ", el("code",{text:"kiro-cli chat --resume-id"}),"). Kiro keeps no heartbeat and its lock lingers as long as the chat terminal stays open, so a Kiro session counts as live only while its transcript changed in the last 8 hours — otherwise it drops to History until you use it again.")],
   ["Titles & “aka”", el("p",{},"A card shows the session's current title. Claude Code regenerates that title as the topic shifts — when it changes, the previous name is kept as the italic ", el("i",{text:"aka"})," line under the title, and stays searchable. (Kiro sessions keep a single title, so no ", el("i",{text:"aka"}),".)")],
@@ -346,6 +394,99 @@ function akaLine(s){
   return el("div",{class:"aka",title:"previous name"+(p.length>1?"s":"")+":\n"+p.join("\n")},
     el("b",{text:"aka"}), " "+p.join(" · "));
 }
+// ---------- DO NEXT ----------
+const GROUPS=[
+  ["ui","Urgent + important","do these first"],
+  ["ask","Your call","the triager couldn't tell: set urgent / important"],
+  ["u","Urgent","quick, but lower stakes"],
+  ["i","Important","schedule these"],
+  ["done","Looks done","nothing pending: check and close"],
+];
+STATE.fopen={ui:true,ask:true,u:true,i:true,done:false};
+const QUAD={ui:["q-ui","Urgent · Important"],u:["q-u","Urgent"],i:["q-i","Important"],ask:["q-ask","your call?"]};
+function quadBadge(f){
+  if(!f) return null;
+  if(f.group==="pending") return el("span",{class:"badge",text:"not triaged yet"});
+  const q=QUAD[f.group]; if(!q) return null;
+  return el("span",{class:"badge "+q[0],title:(f.reason||"")+(f.next_action?"\n→ "+f.next_action:""),text:q[1]});
+}
+async function setLabel(sid, body){ await post("/api/label",{session_id:sid,...body}); toast("saved: the triager will learn from this"); refreshAll(); }
+// Yes/No toggle for one axis. Highlights the current call; a blue ring means the triager was unsure.
+function axisSeg(sid, axis, f){
+  const v=f[axis], by=f[axis+"_by"];
+  const seg=el("span",{class:"seg"+(v==="unsure"||v===null?" unsure":"")});
+  ["yes","no"].forEach(x=>seg.append(el("button",{class:v===x?"on":"",text:x==="yes"?"Yes":"No",
+    title:by==="you"&&v===x?"your call":"mark "+axis+" = "+x,
+    onclick:()=>setLabel(sid,{[axis]:x})})));
+  const tag = by==="you"?"you":by==="live"?"blocked now":v==="unsure"?"AI unsure":by==="ai"?"AI":"";
+  return el("span",{}, document.createTextNode(axis==="urgent"?"Urgent ":"Important "), seg,
+    tag?el("span",{class:"by",text:" "+tag}):null);
+}
+function focusCard(s, g){
+  const f=s.focus||{};
+  const waiting=s.status==="waiting";
+  const youSet=f.urgent_by==="you"||f.important_by==="you";
+  const sub=el("div",{class:"sub"},
+    s.live?el("span",{class:"idot "+(["busy","idle","waiting"].includes(s.status)?s.status:"")}):null,
+    el("span",{class:"badge proj",text:s.project||""}),
+    sourceBadge(s),
+    s.kind==="background"?el("span",{class:"badge bg",text:"background"}):null,
+    waiting?el("span",{class:"badge need",text:"✋ needs you"}):(s.live?el("span",{text:s.status}):el("span",{text:"not running"})),
+    agoCell(s));
+  const ctrl=el("div",{class:"uiset"},
+    axisSeg(s.session_id,"urgent",f), axisSeg(s.session_id,"important",f),
+    youSet?el("button",{class:"ghost",text:"↺ AI",title:"forget your call, let the AI decide again",onclick:()=>setLabel(s.session_id,{clear:true})}):null,
+    el("span",{class:"grow",style:"flex:1"}),
+    copyBtn("⧉ resume", resumeCmd(s)),
+    el("button",{class:"ghost",text:"✓ resolve",title:"mark this session resolved (drops it from Do next)",onclick:()=>toggleResolved(s.session_id,0)}));
+  return el("div",{class:"fcard g-"+g+(waiting?" need":"")},
+    el("div",{class:"title",text:s.title||"(session)"}), sub,
+    f.reason?el("div",{class:"why",text:f.reason}):null,
+    f.next_action?el("div",{class:"next",text:f.next_action}):null,
+    ctrl);
+}
+async function loadFocus(){
+  const d=await api("/api/focus");
+  const box=document.getElementById("focusgroups"); box.textContent="";
+  let shown=0;
+  for(const [g,label,desc] of GROUPS){
+    const list=d.groups[g]||[];
+    if(!list.length) continue;
+    shown+=list.length;
+    const det=el("details",{class:"fgroup"});
+    det.open=!!STATE.fopen[g];
+    det.addEventListener("toggle",()=>{STATE.fopen[g]=det.open;});
+    det.append(el("summary",{}, el("b",{text:label+" · "+list.length}), el("span",{class:"gdesc",text:desc})),
+      el("div",{class:"fgrid"}, ...list.map(s=>focusCard(s,g))));
+    box.append(det);
+  }
+  if(!shown) box.append(el("div",{class:"fempty",text:"Nothing urgent, important or waiting on your call."}));
+  const st=document.getElementById("focusstat"); st.textContent="";
+  st.append(document.createTextNode("last triage "+(d.last_run?ago(d.last_run):"never")+" · runs every 20 min"
+    +(d.pending?" · "+d.pending+" not triaged yet":"")+" · "+d.labels+" call"+(d.labels===1?"":"s")+" learned from"));
+}
+async function learnedDialog(){
+  const d=await api("/api/lessons");
+  const close=()=>{ document.removeEventListener("keydown",onKey); ov.classList.remove("show"); setTimeout(()=>ov.remove(),120); };
+  const onKey=(e)=>{ if(e.key==="Escape") close(); };
+  const v=d.versions[0];
+  const rules=v?v.text.split("\n").filter(Boolean).map(r=>el("li",{text:r.replace(/^- /,"")})):[];
+  const labs=d.recent_labels.map(l=>el("div",{class:"lab-row",
+    text:`${l.title||"(session)"}: you said urgent ${l.urgent||"?"} / important ${l.important||"?"}`
+        +((l.ai_urgent||l.ai_important)?` (AI had ${l.ai_urgent||"?"} / ${l.ai_important||"?"})`:"")}));
+  const ov=el("div",{class:"modal-ov",onclick:(e)=>{ if(e.target===ov) close(); }},
+    el("div",{class:"modal help"},
+      el("h3",{text:"What the triager has learned"}),
+      el("p",{class:"why",text:"Every Yes/No you set is kept as an example in the triager's prompt. After a few new ones it rewrites the rule list below from all your calls. Rules live only in the board's local database."}),
+      v?el("div",{}, el("b",{class:"by",text:`Rules v${v.version}, ${fmtAbs(v.at)}`}), el("ol",{class:"lesson-list"},...rules))
+       :el("p",{class:"fempty",text:"No rules yet. They appear after your first few Yes/No calls."}),
+      el("b",{class:"by",text:"Your recent calls"}),
+      labs.length?el("div",{},...labs):el("p",{class:"fempty",text:"None yet."}),
+      el("div",{class:"modal-acts"}, el("button",{class:"ghost",text:"Close",onclick:close}))));
+  document.addEventListener("keydown",onKey);
+  document.body.append(ov); requestAnimationFrame(()=>ov.classList.add("show"));
+}
+
 // ---------- ACTIVE ----------
 function activeCard(s){
   const waiting=s.status==="waiting";
@@ -355,6 +496,8 @@ function activeCard(s){
     el("span",{class:"badge proj",text:s.project}),
     sourceBadge(s),
     waiting?el("span",{class:"badge need",text:"✋ needs you"}):el("span",{text:s.status}),
+    s.kind==="background"?el("span",{class:"badge bg",text:"background"}):null,
+    quadBadge(s.focus),
     liveAgoCell(s),
     ...gitBadges(s.git),
     s.git&&s.git.branch?el("span",{class:"badge mono",text:s.git.branch}):null,
@@ -498,7 +641,7 @@ async function runSearch(q){
   rows.forEach(s=>box.append(histCard(s)));
 }
 
-function refreshAll(){ loadActive(); if(STATE.searching){ const q=document.getElementById("q").value.trim(); if(q) runSearch(q); else loadHistory(); } else loadHistory(); }
+function refreshAll(){ loadFocus(); loadActive(); if(STATE.searching){ const q=document.getElementById("q").value.trim(); if(q) runSearch(q); else loadHistory(); } else loadHistory(); }
 
 // ---- events ----
 let qTimer;
@@ -511,6 +654,9 @@ document.getElementById("activesort").addEventListener("change",e=>{STATE.active
 document.getElementById("rescan").addEventListener("click",async()=>{
   toast("rescanning…"); const r=await post("/api/rescan",{}); toast(`indexed ${r.changed} changed`); refreshAll();});
 document.getElementById("help").addEventListener("click",helpDialog);
+document.getElementById("learned").addEventListener("click",learnedDialog);
+document.getElementById("triagenow").addEventListener("click",async()=>{
+  await post("/api/triage/run",{}); toast("triage started; results in ~30s"); setTimeout(loadFocus,30000);});
 const histActiveBtn=document.getElementById("histactive");
 histActiveBtn.classList.toggle("on",STATE.histActive);
 histActiveBtn.addEventListener("click",()=>{
@@ -530,8 +676,8 @@ window.addEventListener("keydown",e=>{
 });
 
 // ---- boot ----
-loadActive(); loadHistory();
-setInterval(loadActive, 10000);
+loadFocus(); loadActive(); loadHistory();
+setInterval(()=>{ loadFocus(); loadActive(); }, 10000);
 </script>
 </body>
 </html>

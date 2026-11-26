@@ -18,6 +18,7 @@ your priority, notes or resolved flags, and never writes into ~/.claude or ~/.ki
   python3 triage.py            normal run
   python3 triage.py --dry-run  build digests + print what would be judged, no model calls
   python3 triage.py --all      ignore the change check and re-judge everything in scope
+  python3 triage.py --quiet    no desktop notifications this run (they go out on the next normal run)
 """
 import os, sys, json, time, fcntl, subprocess, concurrent.futures as cf
 
@@ -28,7 +29,7 @@ MODEL = os.environ.get("CSB_TRIAGE_MODEL", "sonnet")
 BATCH = 8                  # sessions per model call
 PARALLEL = 3               # concurrent model calls
 MAX_PER_RUN = 64           # cap per run; the rest wait for the next run (live + most recent go first)
-STALE_S = 12 * 3600        # re-judge an unchanged session after this long (deadlines approach)
+URGENT_RECHECK_S = 24 * 3600  # an unchanged session is re-judged only if it's marked urgent (urgency fades)
 REFLECT_MIN_NEW = 3        # distill new lessons after this many new labels...
 REFLECT_MIN_AGE_S = 12 * 3600  # ...or after this long if there's at least one
 TAIL_BYTES = 3 * 1024 * 1024
@@ -53,7 +54,19 @@ when the evidence is clear, commit.
 Also give:
 - state: "needs_you" (the next move is the owner's), "agent_working" (the agent is mid-task),
   "looks_done" (work finished and nothing is pending; the owner can just close it), or "stale"
-  (abandoned midway, nobody is moving it).
+  (abandoned midway, nobody is moving it). Never say "looks_done" while git shows uncommitted files
+  or unpushed commits: that is unfinished work (needs_you or stale).
+
+"reopened": true means the owner had closed this session and later came back to it, so something new
+came up; judge it on the recent messages. "owner_previous_call" is the owner's own earlier call on this
+session; their urgency call has lapsed because time passed or the session moved on, so re-assess urgency
+now (importance calls stay theirs). Very old sessions (many hours/days since the last message) are rarely
+urgent unless something is clearly still broken or someone is still waiting.
+Importance means finishing it STILL matters now, not that the topic once touched money or customers.
+A session untouched for weeks whose work was probably superseded, shipped elsewhere or dropped is
+"no" (state "stale") unless the digest shows something still open and consequential (money owed,
+a live customer-facing bug, a legal/security exposure). "git" is null when this session isn't the one
+that left the folder's current uncommitted/unpushed work, so don't infer unfinished work from it.
 - reason: <= 20 words, concrete, why you made the urgent/important call.
 - next_action: <= 14 words, imperative, what the OWNER should do next (e.g. "Approve the migration
   prompt", "Reply to the partner with the revised form", "Review diff and push"). If nothing, "Close it".
@@ -158,7 +171,7 @@ def _hours_ago(ts):
     return round((time.time() - e) / 3600, 1) if e else None
 
 
-def build_digest(r, live, meta, git):
+def build_digest(r, live, meta, git, reopened=False, label=None):
     if r["source"] == "kiro":
         humans, asst = _kiro_tail(r["file_path"])
     else:
@@ -177,6 +190,9 @@ def build_digest(r, live, meta, git):
                 if g.get("is_repo") else None),
         "owner_priority": {1: "high", 2: "medium", 3: "low"}.get(meta.get("priority")),
         "owner_note": S.clean(meta.get("note") or "", 200) or None,
+        "reopened": reopened,
+        "owner_previous_call": ({"urgent": label.get("urgent"), "important": label.get("important"), "at": label.get("at")}
+                                if label else None),
         "recent_owner_messages": [S.clean(h, 400) for h in humans],
         "last_agent_message": S.clean(asst[-1500:], 1500),
     }
@@ -277,6 +293,8 @@ def notify(summary, body, urgency="normal"):
 
 
 def send_notifications(c):
+    if "--quiet" in sys.argv:        # backlog sweeps: hold alerts, the next normal run sends them together
+        return 0, 0
     f = S.build_focus(c)
     g = f["groups"]
     seen = {r["key"] for r in c.execute("SELECT key FROM notify_seen")}
@@ -315,20 +333,42 @@ def main():
         return
     c = S.db()
     S.init_db(c)
+    if dry:
+        return run(c, dry, force_all)
+    run_id = c.execute("INSERT INTO triage_run(started, ok) VALUES(?, 0)", (now_iso(),)).lastrowid
+    c.commit()
+    try:
+        judged, failed, cost = run(c, dry, force_all)
+        err = ("%d of the model calls failed" % failed) if failed and not judged else None
+    except Exception as e:
+        judged, cost, err = 0, 0.0, "%s: %s" % (type(e).__name__, e)
+    prev = c.execute("SELECT ok FROM triage_run WHERE id < ? AND finished IS NOT NULL ORDER BY id DESC LIMIT 1",
+                     (run_id,)).fetchone()
+    c.execute("UPDATE triage_run SET finished=?, ok=?, judged=?, cost=?, error=? WHERE id=?",
+              (now_iso(), 0 if err else 1, judged, cost, err, run_id))
+    c.execute("DELETE FROM triage_run WHERE id < ?", (run_id - 500,))
+    c.commit()
+    if err:
+        log("RUN FAILED:", err)
+        if not prev or prev["ok"]:          # alert once per failure streak, not every 20 minutes
+            notify("Session triage is failing", "%s\nThe Do next strip is going stale.\n%s" % (err[:200], BOARD_URL),
+                   "critical")
+        sys.exit(1)
+
+
+def run(c, dry, force_all):
     S.reindex(c)
 
     live = {d.get("sessionId"): d for d in S.read_live() if d.get("sessionId")}
-    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - S.FOCUS_WINDOW_DAYS * 86400))
-    rows = {r["session_id"]: r for r in c.execute(
-        "SELECT s.* FROM session s LEFT JOIN meta m USING(session_id) WHERE COALESCE(m.resolved,0)=0 "
-        "AND (s.last_msg >= ? OR s.last_activity >= ?)", (cutoff, cutoff))}
-    for sid in live:
-        if sid not in rows:
-            r = c.execute("SELECT s.* FROM session s LEFT JOIN meta m USING(session_id) "
-                          "WHERE s.session_id=? AND COALESCE(m.resolved,0)=0", (sid,)).fetchone()
-            if r:
-                rows[sid] = r
+    scope = S.triage_scope(c)
+    rows = {sid: r for sid, (r, _) in scope.items()}
+    window = time.time() - S.FOCUS_WINDOW_DAYS * 86400
+    recent = {sid for sid, r in rows.items() if (S.epoch_utc(r["last_msg"] or r["last_activity"] or "") or 0) >= window}
     ai = {r["session_id"]: r for r in c.execute("SELECT * FROM ai_triage")}
+    labels_all = {}
+    for l in c.execute("SELECT l.* FROM label_log l JOIN (SELECT session_id, MAX(id) mid FROM label_log "
+                       "GROUP BY session_id) x ON l.id=x.mid"):
+        labels_all[l["session_id"]] = dict(l)
 
     todo = []
     for sid, r in rows.items():
@@ -336,22 +376,26 @@ def main():
         status = live[sid].get("status") if sid in live else "not running"
         changed = (a is None or force_all or (r["file_mtime"] or 0) > (a["judged_mtime"] or 0) + 1
                    or (a["judged_status"] or "") != status
-                   or time.time() - (S.epoch_utc(a["judged_at"]) or 0) > STALE_S)
+                   or (a["urgent"] == "yes" and time.time() - (S.epoch_utc(a["judged_at"]) or 0) > URGENT_RECHECK_S))
         if changed:
             todo.append(sid)
-    todo.sort(key=lambda sid: (sid not in live, -(S.epoch_utc(rows[sid]["last_msg"] or "") or 0)))
+    todo.sort(key=lambda sid: (sid not in live, sid not in recent, -(S.epoch_utc(rows[sid]["last_msg"] or "") or 0)))
     todo = todo[:MAX_PER_RUN]
-    log("in scope: %d sessions (%d live); to judge: %d" % (len(rows), len(live), len(todo)))
+    log("in scope: %d sessions (%d recent, %d reopened); to judge: %d" % (
+        len(rows), len(recent), sum(1 for _, ro in scope.values() if ro), len(todo)))
 
-    total_cost = 0.0
+    total_cost, failed = 0.0, 0
     if todo:
         mm = S.meta_map(c, todo)
-        gm = S.git_for(c, [rows[s]["cwd"] for s in todo])
-        digests = [(sid, build_digest(rows[sid], live.get(sid), mm.get(sid, {}), gm.get(rows[sid]["cwd"])))
+        owners = S.git_owners(c, set(live))   # git state only for the folder's latest (or a live) session
+        gm = S.git_for(c, [rows[s]["cwd"] for s in todo if s in owners])
+        digests = [(sid, build_digest(rows[sid], live.get(sid), mm.get(sid, {}),
+                                      gm.get(rows[sid]["cwd"]) if sid in owners else None,
+                                      scope[sid][1], labels_all.get(sid)))
                    for sid in todo]
         if dry:
             print(json.dumps(digests[:3], indent=1, ensure_ascii=False)[:6000])
-            return
+            return 0, 0, 0.0
         mem = memory_block(c)
         batches = [digests[i:i + BATCH] for i in range(0, len(digests), BATCH)]
         status_now = {sid: (live[sid].get("status") if sid in live else "not running") for sid in todo}
@@ -362,6 +406,7 @@ def main():
                     res, missing, cost = fu.result()
                 except Exception as e:
                     log("batch failed:", e)
+                    failed += 1
                     continue
                 total_cost += cost
                 for sid, v in res.items():
@@ -378,13 +423,14 @@ def main():
                 if missing:
                     log("model skipped %d ids; they'll be retried next run" % len(missing))
     elif dry:
-        return
+        return 0, 0, 0.0
     try:
         total_cost += maybe_reflect(c)
     except Exception as e:
         log("reflect failed:", e)
     nu, na = send_notifications(c)
     log("done: judged %d, cost $%.3f, notified %d urgent+important, %d your-call" % (len(todo), total_cost, nu, na))
+    return (len(todo) if not failed else max(0, len(todo) - failed * BATCH)), failed, total_cost
 
 
 if __name__ == "__main__":

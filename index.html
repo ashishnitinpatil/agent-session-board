@@ -166,6 +166,7 @@
   .badge.q-i{color:#d1a24a;border-color:#c99a3f4d}
   .badge.q-ask{color:var(--acc);border-color:#7cb0ff66}
   .badge.bg{color:var(--dim);border-style:dashed}
+  .fwarn{background:#ff6b731a;border:1px solid #ff6b7366;color:#ffb0b4;border-radius:8px;padding:6px 10px;margin-bottom:8px;font-size:12.5px}
   .fempty{color:var(--dim2);font-size:12.5px;padding:4px 0 10px}
   .lesson-list{margin:4px 0 10px;padding-left:18px;color:var(--fg);font-size:12.5px;line-height:1.55}
   .lab-row{font-size:12px;color:var(--dim);padding:2px 0;border-bottom:1px solid var(--line)}
@@ -192,6 +193,7 @@
     <button class="ghost" id="triagenow" title="Run the AI triager now instead of waiting for the next 20-minute run">⟳ triage now</button>
     <button class="ghost" id="learned" title="What the triager has learned from your calls">what it learned</button>
   </div>
+  <div id="focuswarn" class="fwarn" style="display:none"></div>
   <div id="focusgroups"></div>
 </section>
 
@@ -279,7 +281,7 @@ function confirmDialog(msg, yesLabel="Yes"){
 }
 // The board's non-obvious, baked-in behaviours — surfaced so they aren't a mystery.
 const HELP_SECTIONS=[
-  ["Do next", el("p",{},"An AI triager runs every 20 minutes (systemd timer ", el("code",{text:"session-board-triage.timer"}),"). It re-checks live sessions and unresolved ones from the last 14 days that changed, and marks each urgent / important as yes, no or unsure, with a reason and your next action. The strip shows urgent + important first, then the ones it couldn't call (you decide), then urgent, then important. Your Yes/No always wins, is never overwritten, and teaches it: your calls become examples and get distilled into rules (see ", el("i",{text:"what it learned"}),"). A session blocked on you counts as urgent immediately. Desktop alerts fire only for newly urgent + important sessions and for new “your call” ones. It never changes your priority, notes or resolved flags.")],
+  ["Do next", el("p",{},"An AI triager runs every 20 minutes (systemd timer ", el("code",{text:"session-board-triage.timer"}),"). It covers every open session, plus sessions you resolved and then went back to (tagged “reopened”), but only calls the model for ones whose transcript or live status changed since its last verdict (and re-checks urgent ones once a day, since urgency fades); a quiet run costs nothing. It marks each urgent / important as yes, no or unsure, with a reason and your next action. The strip shows urgent + important, then urgent, then important, then the ones it couldn't call at all (you decide); where it knows one axis but not the other, the card sits in the group it knows and asks about the other. Your Yes/No wins and teaches it, but an “urgent” call lapses once the session moves on or after 3 days, since urgency is time-bound; importance calls stick. Resolving a card whose repo has uncommitted or unpushed work asks first. A red banner appears if triage stops running or fails. Your calls become examples and get distilled into rules (see ", el("i",{text:"what it learned"}),"). A session blocked on you counts as urgent immediately. Desktop alerts fire only for newly urgent + important sessions and for new “your call” ones. It never changes your priority, notes or resolved flags.")],
   ["Refreshing", el("p",{},"The Active list polls every 10s. Each poll re-reads live sessions' transcripts, so a new or renamed session shows its real title within a refresh (throttled to ~20s per session, since a busy transcript can be 100+ MB). ", el("code",{text:"↻ rescan"}), " does a full re-index of all history.")],
   ["Sources", el("p",{},"The board tracks both Claude Code and Kiro-cli sessions. Kiro sessions carry a violet ", el("span",{class:"badge kiro",text:"kiro"})," tag; Claude is the unmarked default. Kiro exposes no busy/waiting state, so a live Kiro session shows as ", el("i",{text:"idle"}),". The resume-command button gives the right command for each (", el("code",{text:"claude --resume"})," vs ", el("code",{text:"kiro-cli chat --resume-id"}),"). Kiro keeps no heartbeat and its lock lingers as long as the chat terminal stays open, so a Kiro session counts as live only while its transcript changed in the last 8 hours — otherwise it drops to History until you use it again.")],
   ["Titles & “aka”", el("p",{},"A card shows the session's current title. Claude Code regenerates that title as the topic shifts — when it changes, the previous name is kept as the italic ", el("i",{text:"aka"})," line under the title, and stays searchable. (Kiro sessions keep a single title, so no ", el("i",{text:"aka"}),".)")],
@@ -397,12 +399,14 @@ function akaLine(s){
 // ---------- DO NEXT ----------
 const GROUPS=[
   ["ui","Urgent + important","do these first"],
-  ["ask","Your call","the triager couldn't tell: set urgent / important"],
   ["u","Urgent","quick, but lower stakes"],
   ["i","Important","schedule these"],
+  ["ask","Your call","the triager couldn't tell: set urgent / important"],
   ["done","Looks done","nothing pending: check and close"],
 ];
-STATE.fopen={ui:true,ask:true,u:true,i:true,done:false};
+const FCAP=6;                       // cards shown per group before "show N more"
+STATE.fopen={ui:true,u:true,i:true,ask:true,done:false};
+STATE.fall={};
 const QUAD={ui:["q-ui","Urgent · Important"],u:["q-u","Urgent"],i:["q-i","Important"],ask:["q-ask","your call?"]};
 function quadBadge(f){
   if(!f) return null;
@@ -418,7 +422,7 @@ function axisSeg(sid, axis, f){
   ["yes","no"].forEach(x=>seg.append(el("button",{class:v===x?"on":"",text:x==="yes"?"Yes":"No",
     title:by==="you"&&v===x?"your call":"mark "+axis+" = "+x,
     onclick:()=>setLabel(sid,{[axis]:x})})));
-  const tag = by==="you"?"you":by==="live"?"blocked now":v==="unsure"?"AI unsure":by==="ai"?"AI":"";
+  const tag = by==="you"?"you":by==="live"?"blocked now":(v==="unsure"||v===null)?"? you decide":by==="ai"?"AI":"";
   return el("span",{}, document.createTextNode(axis==="urgent"?"Urgent ":"Important "), seg,
     tag?el("span",{class:"by",text:" "+tag}):null);
 }
@@ -426,23 +430,29 @@ function focusCard(s, g){
   const f=s.focus||{};
   const waiting=s.status==="waiting";
   const youSet=f.urgent_by==="you"||f.important_by==="you";
+  const g_=s.git||{}, unsaved=(g_.dirty||0)+(g_.ahead||0);
   const sub=el("div",{class:"sub"},
     s.live?el("span",{class:"idot "+(["busy","idle","waiting"].includes(s.status)?s.status:"")}):null,
     el("span",{class:"badge proj",text:s.project||""}),
     sourceBadge(s),
     s.kind==="background"?el("span",{class:"badge bg",text:"background"}):null,
     waiting?el("span",{class:"badge need",text:"✋ needs you"}):(s.live?el("span",{text:s.status}):el("span",{text:"not running"})),
+    s.reopened?el("span",{class:"badge q-ask",title:"you resolved this, then came back to it",text:"reopened"}):null,
+    ...gitBadges(s.git),
     agoCell(s));
   const ctrl=el("div",{class:"uiset"},
     axisSeg(s.session_id,"urgent",f), axisSeg(s.session_id,"important",f),
     youSet?el("button",{class:"ghost",text:"↺ AI",title:"forget your call, let the AI decide again",onclick:()=>setLabel(s.session_id,{clear:true})}):null,
     el("span",{class:"grow",style:"flex:1"}),
     copyBtn("⧉ resume", resumeCmd(s)),
-    el("button",{class:"ghost",text:"✓ resolve",title:"mark this session resolved (drops it from Do next)",onclick:()=>toggleResolved(s.session_id,0)}));
+    el("button",{class:"ghost",text:"✓ resolve",title:"mark this session resolved (drops it from Do next)",onclick:async()=>{
+      if(unsaved && !(await confirmDialog(`This repo has ${g_.dirty||0} uncommitted file(s) and ${g_.ahead||0} unpushed commit(s). Resolve anyway?`,"Resolve anyway"))) return;
+      toggleResolved(s.session_id,0);}}));
   return el("div",{class:"fcard g-"+g+(waiting?" need":"")},
     el("div",{class:"title",text:s.title||"(session)"}), sub,
     f.reason?el("div",{class:"why",text:f.reason}):null,
     f.next_action?el("div",{class:"next",text:f.next_action}):null,
+    f.urgent_expired?el("div",{class:"by",text:"Your earlier “urgent: "+f.urgent_expired+"” lapsed (time passed or the session moved on), so urgency is re-assessed."}):null,
     ctrl);
 }
 async function loadFocus(){
@@ -456,11 +466,16 @@ async function loadFocus(){
     const det=el("details",{class:"fgroup"});
     det.open=!!STATE.fopen[g];
     det.addEventListener("toggle",()=>{STATE.fopen[g]=det.open;});
+    const all=STATE.fall[g]||list.length<=FCAP+1, vis=all?list:list.slice(0,FCAP);
     det.append(el("summary",{}, el("b",{text:label+" · "+list.length}), el("span",{class:"gdesc",text:desc})),
-      el("div",{class:"fgrid"}, ...list.map(s=>focusCard(s,g))));
+      el("div",{class:"fgrid"}, ...vis.map(s=>focusCard(s,g))),
+      all?null:el("button",{class:"ghost",style:"margin-top:6px",text:`show ${list.length-FCAP} more`,
+        onclick:()=>{STATE.fall[g]=true; loadFocus();}}));
     box.append(det);
   }
   if(!shown) box.append(el("div",{class:"fempty",text:"Nothing urgent, important or waiting on your call."}));
+  const warn=document.getElementById("focuswarn");
+  warn.textContent=d.warning||""; warn.style.display=d.warning?"block":"none";
   const st=document.getElementById("focusstat"); st.textContent="";
   st.append(document.createTextNode("last triage "+(d.last_run?ago(d.last_run):"never")+" · runs every 20 min"
     +(d.pending?" · "+d.pending+" not triaged yet":"")+" · "+d.labels+" call"+(d.labels===1?"":"s")+" learned from"));

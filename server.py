@@ -111,6 +111,7 @@ CONTENT_CAP = 120000  # chars of conversation text indexed per session (bounded 
 def parse_session(path):
     sid = cwd = branch = slug = None
     ai_titles = []   # ordered, de-duped history of aiTitle values (Claude regenerates it as topics shift)
+    custom_title = None  # a name you gave the session (/rename); beats any AI title
     first_user = last_prompt = started = last = last_msg = version = None
     msg_count = user_msgs = 0
     content_parts, content_len = [], 0
@@ -130,6 +131,8 @@ def parse_session(path):
                 if o.get("version"):    version = o["version"]
                 if o.get("aiTitle") and (not ai_titles or ai_titles[-1] != o["aiTitle"]):
                     ai_titles.append(o["aiTitle"])
+                if "customTitle" in o:   # latest wins; an empty one means you cleared the name
+                    custom_title = (o.get("customTitle") or "").strip() or None
                 if o.get("slug") and not slug: slug = o["slug"]
                 if o.get("lastPrompt"): last_prompt = o["lastPrompt"]
                 ts = o.get("timestamp")
@@ -159,7 +162,9 @@ def parse_session(path):
     except Exception:
         pass
     sid = sid or os.path.splitext(os.path.basename(path))[0]
-    if ai_titles:
+    if custom_title:
+        title, src = custom_title, "custom"
+    elif ai_titles:
         title, src = ai_titles[-1], "ai"
     elif first_user:
         title, src = first_user, "prompt"
@@ -170,7 +175,7 @@ def parse_session(path):
     title = clean(title, 180)
     # earlier aiTitles this session outgrew, most-recent-first — so a name we outgrew is never lost
     prev_titles, seen = [], {title}
-    for t in reversed(ai_titles[:-1]):
+    for t in reversed(ai_titles if custom_title else ai_titles[:-1]):   # with your name, every AI title is an "aka"
         t = clean(t, 180)
         if t and t not in seen:
             seen.add(t); prev_titles.append(t)

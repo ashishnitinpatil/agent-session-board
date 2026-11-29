@@ -10,7 +10,7 @@ Run periodically (systemd timer). Each run:
   4. learns: your explicit labels are fed back as examples, and when enough new ones pile up it
      distills them into a short versioned rule list that goes into every later prompt;
   5. sends a desktop notification for sessions that newly became urgent+important, and one for
-     sessions that newly need your call.
+     running sessions that newly need your call.
 
 Writes only to the board's own SQLite DB (ai_triage / ai_lessons / notify_seen). Never touches
 your priority, notes or resolved flags, and never writes into ~/.claude or ~/.kiro.
@@ -299,7 +299,9 @@ def send_notifications(c):
     g = f["groups"]
     seen = {r["key"] for r in c.execute("SELECT key FROM notify_seen")}
     want = {"ui:" + x["session_id"]: x for x in g["ui"]}
-    want.update({"ask:" + x["session_id"]: x for x in g["ask"]})
+    # "your call" alerts only for running sessions; the rest wait quietly on the board (and alert
+    # if they start running while still undecided). Urgent + important always alerts.
+    want.update({"ask:" + x["session_id"]: x for x in g["ask"] if x["live"]})
     new_ui = [x for k, x in want.items() if k.startswith("ui:") and k not in seen]
     new_ask = [x for k, x in want.items() if k.startswith("ask:") and k not in seen]
     for x in new_ui[:5]:

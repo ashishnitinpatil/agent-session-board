@@ -167,6 +167,20 @@
   .badge.q-ask{color:var(--acc);border-color:#7cb0ff66}
   .badge.bg{color:var(--dim);border-style:dashed}
   .fwarn{background:#ff6b731a;border:1px solid #ff6b7366;color:#ffb0b4;border-radius:8px;padding:6px 10px;margin-bottom:8px;font-size:12.5px}
+  .vtabs{display:inline-flex;gap:4px;background:var(--panel2);border:1px solid var(--line2);border-radius:9px;padding:3px}
+  .vtab{border:none;background:transparent;color:var(--dim);padding:4px 12px;border-radius:6px;font-weight:600;display:inline-flex;gap:6px;align-items:center}
+  .vtab:hover{color:var(--fg)}
+  .vtab.on{background:#7cb0ff26;color:var(--fg)}
+  .vbadge:empty{display:none}
+  .vbadge{font-size:11px;padding:0 7px;border-radius:20px;background:#e5555b33;color:#ff9ea3;border:1px solid #e5555b66}
+  .vbadge.calm{background:transparent;color:var(--dim2);border-color:var(--line2)}
+  .view[hidden]{display:none!important}
+  .focus{border-bottom:none}
+  .undobar{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:70;background:var(--panel2);
+    border:1px solid var(--line2);border-radius:10px;padding:8px 10px 8px 14px;display:flex;gap:12px;align-items:center;
+    box-shadow:0 8px 30px #000a}
+  .undobar .cd{color:var(--dim2);font-size:12px;min-width:28px;text-align:right}
+  .idot.stale{background:var(--dim2)}
   .fempty{color:var(--dim2);font-size:12.5px;padding:4px 0 10px}
   .lesson-list{margin:4px 0 10px;padding-left:18px;color:var(--fg);font-size:12.5px;line-height:1.55}
   .lab-row{font-size:12px;color:var(--dim);padding:2px 0;border-bottom:1px solid var(--line)}
@@ -175,6 +189,10 @@
 <body>
 <header>
   <h1><span class="k">◧</span> Agent Session Board</h1>
+  <nav class="vtabs">
+    <button class="vtab" data-view="focus">Do next<span class="vbadge" id="vb-focus"></span></button>
+    <button class="vtab" data-view="sessions">Sessions<span class="vbadge" id="vb-sessions"></span></button>
+  </nav>
   <span class="stat" id="livestat">…</span>
   <label class="search">
     <svg class="si" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -185,7 +203,7 @@
   <button class="ghost" id="help" title="How this board works">?</button>
 </header>
 
-<section class="focus">
+<section class="focus view" data-view="focus">
   <div class="fhead">
     <h2>Do next</h2>
     <span class="stat" id="focusstat"></span>
@@ -197,7 +215,7 @@
   <div id="focusgroups"></div>
 </section>
 
-<main>
+<main class="view" data-view="sessions">
   <section class="col col-active">
     <h2>Active</h2>
     <div class="controls row1">
@@ -281,9 +299,10 @@ function confirmDialog(msg, yesLabel="Yes"){
 }
 // The board's non-obvious, baked-in behaviours — surfaced so they aren't a mystery.
 const HELP_SECTIONS=[
-  ["Do next", el("p",{},"An AI triager runs every 20 minutes (systemd timer ", el("code",{text:"session-board-triage.timer"}),"). It covers every open session, plus sessions you resolved and then went back to in the last 14 days (tagged “reopened”), but only calls the model for ones whose transcript or live status changed since its last verdict (and re-checks urgent ones once a day, since urgency fades); a quiet run costs nothing. It marks each urgent / important as yes, no or unsure, with a reason and your next action. The strip shows urgent + important, then urgent, then important, then the ones it couldn't call at all (you decide); where it knows one axis but not the other, the card sits in the group it knows and asks about the other. Your Yes/No wins and teaches it, but an “urgent” call lapses once the session moves on or after 3 days, since urgency is time-bound; importance calls stick. Resolving a card whose repo has uncommitted or unpushed work asks first. A red banner appears if triage stops running or fails. Your calls become examples and get distilled into rules (see ", el("i",{text:"what it learned"}),"). A session blocked on you counts as urgent immediately. Desktop alerts fire only for newly urgent + important sessions and for running sessions that newly need your call (not-running ones wait quietly here). It never changes your priority, notes or resolved flags.")],
+  ["Do next", el("p",{},"An AI triager runs every 20 minutes (systemd timer ", el("code",{text:"session-board-triage.timer"}),"). It covers every open session, plus sessions you resolved and then went back to (tagged “reopened”: shown while that new activity is under 14 days old, and after that only while still important or urgent), but only calls the model for ones whose transcript or live status changed since its last verdict (and re-checks urgent ones once a day, since urgency fades); a quiet run costs nothing. It marks each urgent / important as yes, no or unsure, with a reason and your next action. The strip shows urgent + important, then urgent, then important, then the ones it couldn't call at all (you decide); where it knows one axis but not the other, the card sits in the group it knows and asks about the other. Your Yes/No wins and teaches it, but an “urgent” call lapses once the session moves on or after 3 days, since urgency is time-bound; importance calls stick. Resolving a card whose repo has uncommitted or unpushed work asks first. A red banner appears if triage stops running or fails. Your calls become examples and get distilled into rules (see ", el("i",{text:"what it learned"}),"). A session blocked on you counts as urgent immediately. Desktop alerts fire only for newly urgent + important sessions and for running sessions that newly need your call (not-running ones wait quietly here). It never changes your priority, notes or resolved flags.")],
+  ["Layout", el("p",{},"Two tabs: ", el("b",{style:"display:inline",text:"Do next"})," (the triaged strip) and ", el("b",{style:"display:inline",text:"Sessions"})," (Active + History). The tab badges keep the important bit visible from either side: urgent count on Do next, “needs you” count on Sessions. Typing in search jumps to Sessions. Bulk resolves can be undone for 30 seconds.")],
   ["Refreshing", el("p",{},"The Active list polls every 10s. Each poll re-reads live sessions' transcripts, so a new or renamed session shows its real title within a refresh (throttled to ~20s per session, since a busy transcript can be 100+ MB). ", el("code",{text:"↻ rescan"}), " does a full re-index of all history.")],
-  ["Background sessions", el("p",{},"Sessions dispatched from Claude Code's agent view are listed too. One that reports “blocked” but hasn't changed in 24 hours is shown as ", el("i",{text:"stale"})," at the bottom instead of “needs you”: it's a leftover that never exited. Stop it from ", el("code",{text:"claude agents"})," to remove it.")],
+  ["Background sessions", el("p",{},"Sessions dispatched from Claude Code's agent view are listed too. A blocked one stays “needs you” (with “blocked since …”) unless you've resolved that session or it has been blocked for over 7 days; then it's shown as ", el("i",{text:"stale"})," at the bottom: a leftover that never exited. Stop it from ", el("code",{text:"claude agents"})," to remove it.")],
   ["Sources", el("p",{},"The board tracks both Claude Code and Kiro-cli sessions. Kiro sessions carry a violet ", el("span",{class:"badge kiro",text:"kiro"})," tag; Claude is the unmarked default. Kiro exposes no busy/waiting state, so a live Kiro session shows as ", el("i",{text:"idle"}),". The resume-command button gives the right command for each (", el("code",{text:"claude --resume"})," vs ", el("code",{text:"kiro-cli chat --resume-id"}),"). Kiro keeps no heartbeat and its lock lingers as long as the chat terminal stays open, so a Kiro session counts as live only while its transcript changed in the last 8 hours — otherwise it drops to History until you use it again.")],
   ["Titles & “aka”", el("p",{},"A card shows the name you gave the session (", el("code",{text:"/rename"}),") if it has one, otherwise Claude Code's own title; with your name, Claude's titles go on the ", el("i",{text:"aka"})," line. Claude Code regenerates that title as the topic shifts — when it changes, the previous name is kept as the italic ", el("i",{text:"aka"})," line under the title, and stays searchable. (Kiro sessions keep a single title, so no ", el("i",{text:"aka"}),".)")],
   ["Sorting", el("p",{},"Every sort except ", el("i",{text:"last update"})," breaks ties by last update, most-recent first. In the Active list, a session with ", el("b",{style:"display:inline",text:"no priority set sorts the same as High"}),"  — an untriaged live session is treated as important until you say otherwise.")],
@@ -397,6 +416,36 @@ function akaLine(s){
   return el("div",{class:"aka",title:"previous name"+(p.length>1?"s":"")+":\n"+p.join("\n")},
     el("b",{text:"aka"}), " "+p.join(" · "));
 }
+// ---------- VIEWS (tabs) ----------
+function setView(v){
+  STATE.view=v;
+  try{ localStorage.setItem("csb-view",v); }catch(e){}
+  document.querySelectorAll(".view").forEach(n=>{ n.hidden = n.dataset.view!==v; });
+  document.querySelectorAll(".vtab").forEach(b=>b.classList.toggle("on", b.dataset.view===v));
+}
+function setBadge(id, text, calm){
+  const b=document.getElementById(id); b.textContent=text||""; b.classList.toggle("calm",!!calm);
+}
+// ---------- UNDO (bulk resolve) ----------
+// The server returns each session's previous resolved state; undo puts it back exactly (for 30s).
+function offerUndo(label, prev){
+  document.querySelectorAll(".undobar").forEach(n=>n.remove());
+  let left=30;
+  const cd=el("span",{class:"cd",text:left+"s"});
+  const bar=el("div",{class:"undobar"}, el("span",{text:label}),
+    el("button",{text:"Undo",onclick:async()=>{
+      clearInterval(t); bar.remove();
+      await post("/api/meta/restore",{items:prev}); toast("undone"); refreshAll();
+    }}), cd);
+  const t=setInterval(()=>{ left--; cd.textContent=left+"s"; if(left<=0){ clearInterval(t); bar.remove(); } },1000);
+  document.body.append(bar);
+}
+async function bulkResolve(ids){
+  const r=await post("/api/meta/bulk",{session_ids:ids,resolved:true});
+  offerUndo(`Resolved ${ids.length} session${ids.length>1?"s":""}.`, r.prev||[]);
+  refreshAll();
+}
+
 // ---------- DO NEXT ----------
 const GROUPS=[
   ["ui","Urgent + important","do these first"],
@@ -466,10 +515,9 @@ function resolveAllDone(list){
     onclick:async()=>{
       const yes=await confirmDialog(`Mark ${ok.length} “looks done” session${ok.length>1?"s":""} as resolved?`
         +(skip?` ${skip} with uncommitted or unpushed work stay for you to check.`:"")
-        +" Any that get new messages later come back as reopened.",`Resolve ${ok.length}`);
+        +" You can undo for 30 seconds.",`Resolve ${ok.length}`);
       if(!yes) return;
-      await post("/api/meta/bulk",{session_ids:ok.map(x=>x.session_id),resolved:true});
-      toast(`resolved ${ok.length}`); refreshAll();
+      await bulkResolve(ok.map(x=>x.session_id));
     }}));
 }
 async function loadFocus(){
@@ -492,6 +540,9 @@ async function loadFocus(){
     box.append(det);
   }
   if(!shown) box.append(el("div",{class:"fempty",text:"Nothing urgent, important or waiting on your call."}));
+  const urgent=(d.groups.ui||[]).length+(d.groups.u||[]).length;
+  setBadge("vb-focus", d.warning?"!":(urgent?String(urgent):((d.groups.i||[]).length?String((d.groups.i||[]).length):"")), !d.warning&&!urgent);
+  document.getElementById("vb-focus").title = d.warning ? "triage problem" : urgent ? "urgent sessions" : "important sessions";
   const warn=document.getElementById("focuswarn");
   warn.textContent=d.warning||""; warn.style.display=d.warning?"block":"none";
   const st=document.getElementById("focusstat"); st.textContent="";
@@ -530,6 +581,7 @@ function activeCard(s){
     sourceBadge(s),
     waiting?el("span",{class:"badge need",text:"✋ needs you"}):el("span",{text:s.status}),
     s.kind==="background"?el("span",{class:"badge bg",text:"background"}):null,
+    s.blocked_since?el("span",{class:"by",title:fmtAbs(s.blocked_since),text:"blocked since "+fmtAbs(s.blocked_since).split(",")[0]}):null,
     quadBadge(s.focus),
     liveAgoCell(s),
     ...gitBadges(s.git),
@@ -615,6 +667,7 @@ async function loadActive(){
         :(f||p)?"No matching live sessions.":"No live sessions right now."}));
   list.forEach(s=>box.append(activeCard(s)));
   renderActiveStat(d.stats);
+  setBadge("vb-sessions", d.stats.waiting?d.stats.waiting+" needs you":"", false);
   document.getElementById("activeprio").replaceChildren(
     prioFilter(STATE.activePrio, v=>{STATE.activePrio=v; loadActive();}));
   const live=document.getElementById("livestat"); live.textContent="";
@@ -632,6 +685,7 @@ function renderActiveStat(st){
   box.append(chip("waiting",st.waiting,"needs you"),   // always present so its absence is meaningful too
             chip("busy",st.busy,"busy"),
             chip("idle",st.idle,"idle"));
+  if(st.stale) box.append(chip("stale",st.stale,"stale"));
 }
 function setActiveFilter(f){ STATE.activeFilter=STATE.activeFilter===f?null:f; loadActive(); }
 // Client-side sort of live sessions. "status" keeps the server order; every mode still floats waiting (needs-you) to the top.
@@ -642,7 +696,7 @@ function sortActive(list){
   const cmp = s==="recent" ? (x,y)=>t(y).localeCompare(t(x))          // most recently updated first
             : s==="idle"   ? (x,y)=>t(x).localeCompare(t(y))          // longest since update first
             : /* priority */ (x,y)=>(x.priority||1)-(y.priority||1) || t(y).localeCompare(t(x)) || (x.name||"").localeCompare(y.name||"");  // no priority sorts as High(1); ties → last update (recent first)
-  const waitingFirst=x=>x.status==="waiting"?0:1;   // needs-you stays impossible to miss regardless of sort
+  const waitingFirst=x=>x.status==="waiting"?0:x.status==="stale"?2:1;   // needs-you on top, leftover stale ones at the bottom, in every sort
   return [...list].sort((x,y)=> waitingFirst(x)-waitingFirst(y) || cmp(x,y));
 }
 async function loadHistory(){
@@ -680,6 +734,7 @@ function refreshAll(){ loadFocus(); loadActive(); if(STATE.searching){ const q=d
 let qTimer;
 document.getElementById("q").addEventListener("input",e=>{
   clearTimeout(qTimer); const q=e.target.value.trim();
+  if(q && STATE.view!=="sessions") setView("sessions");
   qTimer=setTimeout(()=>{ if(q) runSearch(q); else {STATE.searching=false; loadHistory();} },180);
 });
 document.getElementById("sort").addEventListener("change",e=>{STATE.sort=e.target.value; loadHistory();});
@@ -701,7 +756,7 @@ document.getElementById("bulk").addEventListener("click",async()=>{
   const ids=STATE.lastFiltered; if(!ids.length){toast("nothing to resolve");return;}
   const ok=await confirmDialog(`Mark ${ids.length} session${ids.length>1?"s":""} in this view as resolved?`,`Resolve ${ids.length}`);
   if(!ok) return;
-  await post("/api/meta/bulk",{session_ids:ids,resolved:true}); toast(`resolved ${ids.length}`); refreshAll();});
+  await bulkResolve(ids);});
 window.addEventListener("keydown",e=>{
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();document.getElementById("q").focus();}
   if(e.key==="Escape"&&document.activeElement===document.getElementById("q")){
@@ -709,6 +764,9 @@ window.addEventListener("keydown",e=>{
 });
 
 // ---- boot ----
+document.querySelectorAll(".vtab").forEach(b=>b.addEventListener("click",()=>setView(b.dataset.view)));
+let _v="focus"; try{ _v=localStorage.getItem("csb-view")||"focus"; }catch(e){}
+setView(_v==="sessions"?"sessions":"focus");
 loadFocus(); loadActive(); loadHistory();
 setInterval(()=>{ loadFocus(); loadActive(); }, 10000);
 </script>

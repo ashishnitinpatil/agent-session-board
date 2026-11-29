@@ -326,6 +326,8 @@ def init_db(c):
       version INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, text TEXT, label_upto INTEGER
     );
     CREATE TABLE IF NOT EXISTS notify_seen(key TEXT PRIMARY KEY, at TEXT);
+    -- sessions seen as "reopened" while recent; they stay in view past the window while still important/urgent
+    CREATE TABLE IF NOT EXISTS reopened_seen(session_id TEXT PRIMARY KEY, first_seen TEXT);
     CREATE TABLE IF NOT EXISTS triage_run(
       id INTEGER PRIMARY KEY AUTOINCREMENT, started TEXT, finished TEXT, ok INTEGER,
       judged INTEGER, cost REAL, error TEXT
@@ -576,7 +578,19 @@ def read_kiro_live():
     return out
 
 
-BG_STALE_S = 24 * 3600   # a background session "blocked" with no transcript change this long is a leftover, not a live ask
+BG_STALE_S = 7 * 86400   # blocked this long with no transcript change = a leftover that never exited
+
+
+def bg_status(state, idle_s, resolved=False):
+    """Status for a background session from agent view. A blocked session writes nothing while it
+    waits, so 'no recent change' alone can't tell a real ask from a leftover: it stays 'waiting'
+    (needs you) unless you've resolved that session or it has been blocked for over BG_STALE_S."""
+    st = (state or "").lower()
+    if st == "blocked":
+        return "stale" if (resolved or (idle_s is not None and idle_s > BG_STALE_S)) else "waiting"
+    return "idle" if st == "idle" else "busy"
+
+
 BG_DONE_STATES = {"done", "failed", "stopped", "completed", "cancelled", "canceled", "killed", "exited"}
 _BG_CACHE = {"at": 0.0, "rows": []}
 _BG_LOCK = threading.Lock()
@@ -602,17 +616,27 @@ def read_background():
                 st = (x.get("state") or x.get("status") or "").lower()
                 if st in BG_DONE_STATES:
                     continue
-                status = "waiting" if st == "blocked" else ("idle" if st == "idle" else "busy")
                 tp = glob.glob(os.path.join(PROJECTS, "*", x["sessionId"] + ".jsonl"))
-                if tp and time.time() - os.path.getmtime(tp[0]) > BG_STALE_S:
-                    status = "stale"   # agent view still lists it, but nothing has happened in a day+
+                mt = os.path.getmtime(tp[0]) if tp else None
                 rows.append(dict(sessionId=x["sessionId"], name=clean(x.get("name") or "", 60),
-                                 cwd=x.get("cwd") or "", status=status, kind="background",
-                                 startedAt=x.get("startedAt"), source="claude"))
+                                 cwd=x.get("cwd") or "", status=bg_status(st, time.time() - mt if mt else None),
+                                 bg_state=st, kind="background", startedAt=x.get("startedAt"), source="claude",
+                                 updatedAt=int(mt * 1000) if mt else None))
         except Exception:
             pass
         _BG_CACHE["rows"] = rows
         return list(rows)
+
+
+def demote_resolved_bg(c, live):
+    """A blocked background session you've already resolved is a leftover, not a live ask."""
+    bg = [d for d in live if d.get("kind") == "background" and d.get("status") == "waiting"]
+    if bg:
+        mm = meta_map(c, [d["sessionId"] for d in bg])
+        for d in bg:
+            if mm.get(d["sessionId"], {}).get("resolved"):
+                d["status"] = bg_status(d.get("bg_state"), None, resolved=True)
+    return live
 
 
 def read_live():
@@ -652,7 +676,7 @@ def meta_map(c, ids=None):
 
 
 def build_active(c):
-    live = read_live()
+    live = demote_resolved_bg(c, read_live())
     _refresh_live(c, live)   # parse-on-poll so new/renamed live sessions show their real aiTitle
     ids = [d.get("sessionId") for d in live if d.get("sessionId")]
     idx = {r["session_id"]: r for r in c.execute(
@@ -683,9 +707,10 @@ def build_active(c):
             priority=m.get("priority"), resolved=m.get("resolved", 0), note=m.get("note", ""),
             git=gm.get(cwd, dict(is_repo=0, dirty=0, ahead=0, branch="")),
             kind=d.get("kind", "interactive"), focus=fm.get(sid),
+            blocked_since=(ms_to_iso(d.get("updatedAt")) if d.get("bg_state") == "blocked" else None),
         ))
     # "waiting" = blocked on human input (permission prompt / question / plan approval) — surface it first
-    order = {"waiting": 0, "busy": 1, "idle": 2}
+    order = {"waiting": 0, "busy": 1, "idle": 2, "stale": 4}
     def _recent(r):  # tie-break within a status/priority group by last update, most-recent first
         return -(epoch_utc(r.get("updated_at") or r.get("status_since") or r.get("last_activity") or "") or 0)
     # no explicit priority sorts the same as High (1) in the active list — an untriaged live session
@@ -693,8 +718,9 @@ def build_active(c):
     out.sort(key=lambda r: (order.get(r["status"], 3), (r["priority"] or 1), _recent(r), r["name"]))
     waiting = sum(1 for r in out if r["status"] == "waiting")
     busy = sum(1 for r in out if r["status"] == "busy")
-    return dict(active=out, stats=dict(active=len(out), waiting=waiting, busy=busy,
-                                       idle=len(out) - waiting - busy))
+    stale = sum(1 for r in out if r["status"] == "stale")
+    return dict(active=out, stats=dict(active=len(out), waiting=waiting, busy=busy, stale=stale,
+                                       idle=len(out) - waiting - busy - stale))
 
 
 # ---------------------------------------------------------------- focus (urgent / important)
@@ -715,12 +741,27 @@ def _ts_epoch(ts):
         return None
 
 
-def triage_scope(c):
-    """Sessions the triager owns: unresolved ones (any age), and resolved ones you went back to
-    recently (new messages after resolving, within FOCUS_WINDOW_DAYS; an old session resumed briefly
-    months ago stays resolved). Returns {sid: (row, reopened)}."""
+def _still_matters(ai, lab):
+    """Important or urgent per your call, else per the triager."""
+    for ax in ("important", "urgent"):
+        v = lab.get(ax) if lab and lab.get(ax) in ("yes", "no") else (ai or {}).get(ax)
+        if v == "yes":
+            return True
+    return False
+
+
+def triage_scope(c, record=False):
+    """Sessions the triager owns: unresolved ones (any age), and resolved ones you went back to.
+    A reopened session counts while its new activity is recent (FOCUS_WINDOW_DAYS), and after that
+    for as long as you or the triager still mark it important or urgent; an old session resumed
+    briefly months ago (never seen as reopened while recent) stays resolved.
+    record=True (the triage run) remembers newly seen reopened sessions. Returns {sid: (row, reopened)}."""
     out = {}
     recent = time.time() - FOCUS_WINDOW_DAYS * 86400
+    seen = {r["session_id"] for r in c.execute("SELECT session_id FROM reopened_seen")}
+    ai = {r["session_id"]: dict(r) for r in c.execute("SELECT session_id, urgent, important FROM ai_triage")}
+    labs = latest_labels(c)
+    newly = []
     for r in c.execute("SELECT s.*, m.resolved AS m_resolved, m.resolved_at AS m_resolved_at "
                        "FROM session s LEFT JOIN meta m USING(session_id)"):
         sid = r["session_id"]
@@ -728,8 +769,18 @@ def triage_scope(c):
             out[sid] = (r, False)
             continue
         ra, lm = _ts_epoch(r["m_resolved_at"]), epoch_utc(r["last_msg"] or "")
-        if ra and lm and lm > ra + 300 and lm >= recent:
+        if not (ra and lm and lm > ra + 300):
+            continue                      # still closed: nothing new since you resolved it
+        if lm >= recent:
             out[sid] = (r, True)          # reopened: you came back to it after closing it
+            if sid not in seen:
+                newly.append(sid)
+        elif sid in seen and _still_matters(ai.get(sid), labs.get(sid)):
+            out[sid] = (r, True)          # reopened a while ago and still important/urgent: keep it
+    if record and newly:
+        c.executemany("INSERT OR IGNORE INTO reopened_seen(session_id, first_seen) VALUES(?,?)",
+                      [(sid, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())) for sid in newly])
+        c.commit()
     return out
 
 
@@ -832,7 +883,7 @@ def run_status(c):
 def build_focus(c):
     """The 'Do next' strip: urgent+important, urgent, important, then the ones only you can call,
     plus sessions the triager thinks are finished (close them out)."""
-    live = {d.get("sessionId"): d for d in read_live() if d.get("sessionId")}
+    live = {d.get("sessionId"): d for d in demote_resolved_bg(c, read_live()) if d.get("sessionId")}
     scope = triage_scope(c)
     ids = list(scope)
     fm = focus_map(c, ids, {sid: d.get("status") for sid, d in live.items()},
@@ -1129,9 +1180,18 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/meta/bulk":
                 ids = body.get("session_ids") or []
                 val = 1 if body.get("resolved") else 0
+                prev = [dict(session_id=sid, resolved=m.get("resolved", 0), resolved_at=m.get("resolved_at"))
+                        for sid, m in ((sid, meta_map(c, [sid]).get(sid, {})) for sid in ids)]
                 for sid in ids:
                     set_meta(c, sid, resolved=val)
-                return self._send(200, {"ok": True, "count": len(ids)})
+                return self._send(200, {"ok": True, "count": len(ids), "prev": prev})
+            if u.path == "/api/meta/restore":   # undo a bulk resolve: put resolved + resolved_at back exactly
+                items = body.get("items") or []
+                for it in items:
+                    c.execute("UPDATE meta SET resolved=?, resolved_at=? WHERE session_id=?",
+                              (1 if it.get("resolved") else 0, it.get("resolved_at"), it.get("session_id")))
+                c.commit()
+                return self._send(200, {"ok": True, "count": len(items)})
             if u.path == "/api/label":
                 add_label(c, body.get("session_id"), body.get("urgent"), body.get("important"),
                           clear=bool(body.get("clear")))

@@ -361,8 +361,8 @@ def main():
 def run(c, dry, force_all):
     S.reindex(c)
 
-    live = {d.get("sessionId"): d for d in S.read_live() if d.get("sessionId")}
-    scope = S.triage_scope(c)
+    live = {d.get("sessionId"): d for d in S.demote_resolved_bg(c, S.read_live()) if d.get("sessionId")}
+    scope = S.triage_scope(c, record=True)
     rows = {sid: r for sid, (r, _) in scope.items()}
     window = time.time() - S.FOCUS_WINDOW_DAYS * 86400
     recent = {sid for sid, r in rows.items() if (S.epoch_utc(r["last_msg"] or r["last_activity"] or "") or 0) >= window}

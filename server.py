@@ -576,6 +576,7 @@ def read_kiro_live():
     return out
 
 
+BG_STALE_S = 24 * 3600   # a background session "blocked" with no transcript change this long is a leftover, not a live ask
 BG_DONE_STATES = {"done", "failed", "stopped", "completed", "cancelled", "canceled", "killed", "exited"}
 _BG_CACHE = {"at": 0.0, "rows": []}
 _BG_LOCK = threading.Lock()
@@ -602,6 +603,9 @@ def read_background():
                 if st in BG_DONE_STATES:
                     continue
                 status = "waiting" if st == "blocked" else ("idle" if st == "idle" else "busy")
+                tp = glob.glob(os.path.join(PROJECTS, "*", x["sessionId"] + ".jsonl"))
+                if tp and time.time() - os.path.getmtime(tp[0]) > BG_STALE_S:
+                    status = "stale"   # agent view still lists it, but nothing has happened in a day+
                 rows.append(dict(sessionId=x["sessionId"], name=clean(x.get("name") or "", 60),
                                  cwd=x.get("cwd") or "", status=status, kind="background",
                                  startedAt=x.get("startedAt"), source="claude"))

@@ -712,9 +712,11 @@ def _ts_epoch(ts):
 
 
 def triage_scope(c):
-    """Sessions the triager owns: unresolved ones (any age), resolved ones you went back to after
-    resolving (new messages since). Returns {sid: (row, reopened)}."""
+    """Sessions the triager owns: unresolved ones (any age), and resolved ones you went back to
+    recently (new messages after resolving, within FOCUS_WINDOW_DAYS; an old session resumed briefly
+    months ago stays resolved). Returns {sid: (row, reopened)}."""
     out = {}
+    recent = time.time() - FOCUS_WINDOW_DAYS * 86400
     for r in c.execute("SELECT s.*, m.resolved AS m_resolved, m.resolved_at AS m_resolved_at "
                        "FROM session s LEFT JOIN meta m USING(session_id)"):
         sid = r["session_id"]
@@ -722,7 +724,7 @@ def triage_scope(c):
             out[sid] = (r, False)
             continue
         ra, lm = _ts_epoch(r["m_resolved_at"]), epoch_utc(r["last_msg"] or "")
-        if ra and lm and lm > ra + 300:
+        if ra and lm and lm > ra + 300 and lm >= recent:
             out[sid] = (r, True)          # reopened: you came back to it after closing it
     return out
 

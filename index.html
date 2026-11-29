@@ -281,7 +281,7 @@ function confirmDialog(msg, yesLabel="Yes"){
 }
 // The board's non-obvious, baked-in behaviours — surfaced so they aren't a mystery.
 const HELP_SECTIONS=[
-  ["Do next", el("p",{},"An AI triager runs every 20 minutes (systemd timer ", el("code",{text:"session-board-triage.timer"}),"). It covers every open session, plus sessions you resolved and then went back to (tagged “reopened”), but only calls the model for ones whose transcript or live status changed since its last verdict (and re-checks urgent ones once a day, since urgency fades); a quiet run costs nothing. It marks each urgent / important as yes, no or unsure, with a reason and your next action. The strip shows urgent + important, then urgent, then important, then the ones it couldn't call at all (you decide); where it knows one axis but not the other, the card sits in the group it knows and asks about the other. Your Yes/No wins and teaches it, but an “urgent” call lapses once the session moves on or after 3 days, since urgency is time-bound; importance calls stick. Resolving a card whose repo has uncommitted or unpushed work asks first. A red banner appears if triage stops running or fails. Your calls become examples and get distilled into rules (see ", el("i",{text:"what it learned"}),"). A session blocked on you counts as urgent immediately. Desktop alerts fire only for newly urgent + important sessions and for new “your call” ones. It never changes your priority, notes or resolved flags.")],
+  ["Do next", el("p",{},"An AI triager runs every 20 minutes (systemd timer ", el("code",{text:"session-board-triage.timer"}),"). It covers every open session, plus sessions you resolved and then went back to in the last 14 days (tagged “reopened”), but only calls the model for ones whose transcript or live status changed since its last verdict (and re-checks urgent ones once a day, since urgency fades); a quiet run costs nothing. It marks each urgent / important as yes, no or unsure, with a reason and your next action. The strip shows urgent + important, then urgent, then important, then the ones it couldn't call at all (you decide); where it knows one axis but not the other, the card sits in the group it knows and asks about the other. Your Yes/No wins and teaches it, but an “urgent” call lapses once the session moves on or after 3 days, since urgency is time-bound; importance calls stick. Resolving a card whose repo has uncommitted or unpushed work asks first. A red banner appears if triage stops running or fails. Your calls become examples and get distilled into rules (see ", el("i",{text:"what it learned"}),"). A session blocked on you counts as urgent immediately. Desktop alerts fire only for newly urgent + important sessions and for new “your call” ones. It never changes your priority, notes or resolved flags.")],
   ["Refreshing", el("p",{},"The Active list polls every 10s. Each poll re-reads live sessions' transcripts, so a new or renamed session shows its real title within a refresh (throttled to ~20s per session, since a busy transcript can be 100+ MB). ", el("code",{text:"↻ rescan"}), " does a full re-index of all history.")],
   ["Sources", el("p",{},"The board tracks both Claude Code and Kiro-cli sessions. Kiro sessions carry a violet ", el("span",{class:"badge kiro",text:"kiro"})," tag; Claude is the unmarked default. Kiro exposes no busy/waiting state, so a live Kiro session shows as ", el("i",{text:"idle"}),". The resume-command button gives the right command for each (", el("code",{text:"claude --resume"})," vs ", el("code",{text:"kiro-cli chat --resume-id"}),"). Kiro keeps no heartbeat and its lock lingers as long as the chat terminal stays open, so a Kiro session counts as live only while its transcript changed in the last 8 hours — otherwise it drops to History until you use it again.")],
   ["Titles & “aka”", el("p",{},"A card shows the name you gave the session (", el("code",{text:"/rename"}),") if it has one, otherwise Claude Code's own title; with your name, Claude's titles go on the ", el("i",{text:"aka"})," line. Claude Code regenerates that title as the topic shifts — when it changes, the previous name is kept as the italic ", el("i",{text:"aka"})," line under the title, and stays searchable. (Kiro sessions keep a single title, so no ", el("i",{text:"aka"}),".)")],
@@ -455,6 +455,22 @@ function focusCard(s, g){
     f.urgent_expired?el("div",{class:"by",text:"Your earlier “urgent: "+f.urgent_expired+"” lapsed (time passed or the session moved on), so urgency is re-assessed."}):null,
     ctrl);
 }
+// One click to close every "looks done" card, except ones whose repo still has unsaved work.
+function resolveAllDone(list){
+  const unsaved=x=>((x.git||{}).dirty||0)+((x.git||{}).ahead||0)>0;
+  const ok=list.filter(x=>!unsaved(x)), skip=list.length-ok.length;
+  if(!ok.length) return null;
+  return el("div",{style:"margin:0 0 8px"}, el("button",{class:"btn-danger",
+    text:`✓ Resolve all ${ok.length}`+(skip?` (skips ${skip} with unsaved work)`:""),
+    onclick:async()=>{
+      const yes=await confirmDialog(`Mark ${ok.length} “looks done” session${ok.length>1?"s":""} as resolved?`
+        +(skip?` ${skip} with uncommitted or unpushed work stay for you to check.`:"")
+        +" Any that get new messages later come back as reopened.",`Resolve ${ok.length}`);
+      if(!yes) return;
+      await post("/api/meta/bulk",{session_ids:ok.map(x=>x.session_id),resolved:true});
+      toast(`resolved ${ok.length}`); refreshAll();
+    }}));
+}
 async function loadFocus(){
   const d=await api("/api/focus");
   const box=document.getElementById("focusgroups"); box.textContent="";
@@ -467,10 +483,11 @@ async function loadFocus(){
     det.open=!!STATE.fopen[g];
     det.addEventListener("toggle",()=>{STATE.fopen[g]=det.open;});
     const all=STATE.fall[g]||list.length<=FCAP+1, vis=all?list:list.slice(0,FCAP);
-    det.append(el("summary",{}, el("b",{text:label+" · "+list.length}), el("span",{class:"gdesc",text:desc})),
+    det.append(...[el("summary",{}, el("b",{text:label+" · "+list.length}), el("span",{class:"gdesc",text:desc})),
+      g==="done"?resolveAllDone(list):null,
       el("div",{class:"fgrid"}, ...vis.map(s=>focusCard(s,g))),
       all?null:el("button",{class:"ghost",style:"margin-top:6px",text:`show ${list.length-FCAP} more`,
-        onclick:()=>{STATE.fall[g]=true; loadFocus();}}));
+        onclick:()=>{STATE.fall[g]=true; loadFocus();}})].filter(Boolean));   // native append would print "null"
     box.append(det);
   }
   if(!shown) box.append(el("div",{class:"fempty",text:"Nothing urgent, important or waiting on your call."}));
